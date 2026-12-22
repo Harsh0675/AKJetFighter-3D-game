@@ -1,5 +1,7 @@
 # AKJetFighter
 
+**Play it now: https://akjetfighter.vercel.app**
+
 A 3D fighter jet game that runs in the browser. You are Captain Akeshu: take off, fly to the enemy base with your squad and bring the Crimson Wing down.
 
 ## Features
