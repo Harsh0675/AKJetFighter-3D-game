@@ -103,7 +103,7 @@
     <b>Z or double-click</b><span>Reset the camera</span>
     <b>N</b><span>Switch night / day while flying</span>
     <b>T</b><span>Show / hide squad video call</span>
-    <b>G</b><span>High / low graphics</span>
+    <b>G</b><span>High graphics / smooth mode</span>
     <b>ENTER</b><span>Skip take-off</span>
     <b>P / M</b><span>Pause / mute</span>
   </div></details>
@@ -128,7 +128,7 @@ const clamp = THREE.MathUtils.clamp, rand = (a,b) => a + Math.random()*(b-a);
 const $ = id => document.getElementById(id);
 
 /* ---------- renderer / scene ---------- */
-const renderer = new THREE.WebGLRenderer({antialias:true});
+const renderer = new THREE.WebGLRenderer({antialias:false, powerPreference:'high-performance'});
 renderer.setPixelRatio(Math.min(devicePixelRatio, 1.75));
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 document.body.prepend(renderer.domElement);
@@ -145,12 +145,23 @@ sunLight.castShadow = true; sunLight.shadow.mapSize.set(2048, 2048); sunLight.sh
 Object.assign(sunLight.shadow.camera, {left:-45, right:45, top:45, bottom:-45, near:1, far:420});
 const shade = root => root.traverse(o => { if (o.isMesh && !o.material.transparent){ o.castShadow = true; o.receiveShadow = true; } });
 let highQuality = true, autoLowered = false, slowFor = 0;
-function toggleQuality(){
-  highQuality = !highQuality;
+let sharpness = .8, meterTime = 0, meterFrames = 0;
+function applyQuality(){
+  const lite = !highQuality;
   bloom.enabled = film.enabled = highQuality; sunLight.castShadow = highQuality;
   for (const rt of [composer.renderTarget1, composer.renderTarget2]){ rt.samples = highQuality ? 2 : 0; rt.dispose(); }
-  const pr = highQuality ? Math.min(devicePixelRatio, 1.25) : .8;
+  const pr = highQuality ? Math.min(devicePixelRatio, 1.25) : sharpness;
   renderer.setPixelRatio(pr); composer.setPixelRatio(pr); renderer.setSize(innerWidth, innerHeight); composer.setSize(innerWidth, innerHeight);
+}
+function toggleQuality(){ highQuality = !highQuality; applyQuality(); applyWorld(); }
+// every second or so, trade a little sharpness for speed (or take it back)
+function meter(dt){
+  if (highQuality || document.hidden || state === 'pause') return;
+  meterTime += dt; meterFrames++;
+  if (meterTime < 1.2) return;
+  const each = meterTime/meterFrames; meterTime = meterFrames = 0;
+  const next = clamp(sharpness + (each > 1/34 ? -.08 : each < 1/52 ? .06 : 0), .5, Math.min(devicePixelRatio, 1));
+  if (next !== sharpness){ sharpness = next; renderer.setPixelRatio(sharpness); renderer.setSize(innerWidth, innerHeight); }
 }
 
 const composer = new EffectComposer(renderer, new THREE.WebGLRenderTarget(1, 1, {type:THREE.HalfFloatType, samples:2}));
@@ -176,9 +187,9 @@ composer.addPass(film);
 const ZENITH = new THREE.Color(), LIGHT = new THREE.Color(), CLOUD = new THREE.Color();
 const skyMat = new THREE.ShaderMaterial({
   side: THREE.BackSide, depthWrite: false, fog: false,
-  uniforms: { sun:{value:SUN}, horizon:{value:HORIZON}, zenith:{value:ZENITH}, light:{value:LIGHT}, cloud:{value:CLOUD}, night:{value:0}, time:{value:0} },
+  uniforms: { sun:{value:SUN}, horizon:{value:HORIZON}, zenith:{value:ZENITH}, light:{value:LIGHT}, cloud:{value:CLOUD}, night:{value:0}, time:{value:0}, lite:{value:0} },
   vertexShader: `varying vec3 d; void main(){ d=position; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.); }`,
-  fragmentShader: `uniform vec3 sun,horizon,zenith,light,cloud; uniform float night,time; varying vec3 d;
+  fragmentShader: `uniform vec3 sun,horizon,zenith,light,cloud; uniform float night,time,lite; varying vec3 d;
     float H(vec2 p){ return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }
     float N(vec2 p){ vec2 i=floor(p),t=fract(p); t=t*t*(3.-2.*t);
       return mix(mix(H(i),H(i+vec2(1,0)),t.x),mix(H(i+vec2(0,1)),H(i+vec2(1,1)),t.x),t.y); }
@@ -218,9 +229,9 @@ const skyMat = new THREE.ShaderMaterial({
         c+=light*9.*smoothstep(.99935,.99968,s);
       }
       if(n.y>0.){ vec2 q=n.xz/(n.y+.11)*1.9;
-        float f=F(q+F(q*1.7)*.9);
+        float f=lite>.5 ? G(q+G(q*1.7)*.9) : F(q+F(q*1.7)*.9);
         float cover=smoothstep(.5,.78,f)*smoothstep(0.,.14,n.y);
-        float shade=F(q*2.3+sun.xz*.25);
+        float shade=lite>.5 ? G(q*2.3+sun.xz*.25) : F(q*2.3+sun.xz*.25);
         vec3 cc=cloud*(1.15-.55*smoothstep(.35,.7,shade))+light*pow(s,12.)*.55;
         c=mix(c,cc,cover*.88); }
       gl_FragColor=vec4(c,1.);
@@ -316,11 +327,13 @@ function rawHeight(x,z){
 }
 const CH = 4000, SEG = 84, RING = 2;
 const landMat = new THREE.MeshStandardMaterial({vertexColors:true, roughness:0.95, envMapIntensity:0.12});
+const landLite = {value:0};
 landMat.onBeforeCompile = sh => {
+  sh.uniforms.landLite = landLite;
   sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nvarying vec3 vW; varying float vSlope;')
     .replace('#include <begin_vertex>', '#include <begin_vertex>\nvW=(modelMatrix*vec4(position,1.)).xyz; vSlope=normal.y;');
   sh.fragmentShader = sh.fragmentShader.replace('#include <common>', `#include <common>
-    varying vec3 vW; varying float vSlope;
+    varying vec3 vW; varying float vSlope; uniform float landLite;
     float hs(vec2 p){ return fract(sin(dot(p,vec2(12.9898,78.233)))*43758.5453); }
     float vn(vec2 p){ vec2 i=floor(p),f=fract(p); f=f*f*(3.-2.*f);
       return mix(mix(hs(i),hs(i+vec2(1,0)),f.x),mix(hs(i+vec2(0,1)),hs(i+vec2(1,1)),f.x),f.y); }`)
@@ -336,7 +349,7 @@ landMat.onBeforeCompile = sh => {
     diffuseColor.rgb*=.6+.8*det;
     diffuseColor.rgb=mix(diffuseColor.rgb, vec3(.8,.86,.9), smoothstep(5.,.5,abs(vW.y-1.))*smoothstep(.35,.7,vn(vW.xz/7.)));`)
     .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
-    { vec2 q=vW.xz+vec2(vW.y*.7,vW.y*.4);
+    if (landLite < .5){ vec2 q=vW.xz+vec2(vW.y*.7,vW.y*.4);
       float bh=(vn(q/46.)*9.+vn(q/17.)*4.+vn(q/6.)*1.4)*smoothstep(4.,30.,vW.y);
       vec3 sx=dFdx(-vViewPosition), sy=dFdy(-vViewPosition), r1=cross(sy,normal), r2=cross(normal,sx);
       float det2=dot(sx,r1);
@@ -358,10 +371,11 @@ const animalGeo = merge([bx(4.2,2.1,1.7,0,3,0), bx(.9,2.2,.8,2.2,4.3,0), bx(1.8,
 const animalMat = new THREE.MeshStandardMaterial({roughness:.9, envMapIntensity:.2});
 const HIDES = [0x8a5a32, 0x6b4423, 0xd9d2c4, 0x2a211c, 0xa9773f];
 const treeMat = new THREE.MeshStandardMaterial({color:0xffffff, roughness:1, flatShading:true, envMapIntensity:.15});
-function plantTrees(chunk, cx, cz){
+function* plantTrees(chunk, cx, cz){
   const trees = new THREE.InstancedMesh(treeGeo, treeMat, 2000), m = new THREE.Matrix4(), c = new THREE.Color();
   let n = 0;
   for (let i=0;i<3400 && n<2000;i++){
+    if (i % 60 === 59) yield;
     const x = (cx + hash(i+cx*13.1, cz*7.7) - .5)*CH, z = (cz + hash(cz*3.3+i, cx*9.1+5) - .5)*CH;
     if (noise(x/420, z/420) < .34 || Math.hypot(x-basePos.x, z-basePos.z) < 1150 || Math.hypot(x-homePos.x, z-homePos.z) < 800) continue;
     const h = groundHeight(x,z);
@@ -378,12 +392,13 @@ function plantTrees(chunk, cx, cz){
       trees.setMatrixAt(n, m); trees.setColorAt(n, c.setHSL(.27 + hash(i+j,9)*.07, .42, .08 + hash(i,j)*.07)); n++;
     }
   }
-  trees.count = n; chunk.add(trees);
+  trees.count = n; trees.userData = {kind:'pine', full:n}; chunk.add(trees); thin(trees);
   // round trees and bushes lower down, herds grazing on the flat meadows
-  const scatter = (geo, mat, max, tries, seed, low, high, size, paint) => {
+  const scatter = function*(kind, geo, mat, max, tries, seed, low, high, size, paint){
     const mesh = new THREE.InstancedMesh(geo, mat, max), q = new THREE.Quaternion(), at = V(), sc = V();
     let k = 0;
     for (let i=0;i<tries && k<max;i++){
+      if (i % 80 === 79) yield;
       const x = (cx + hash(i+seed+cx*3.7, cz*5.1) - .5)*CH, z = (cz + hash(cz*8.3+i, cx*2.9+seed) - .5)*CH;
       if (Math.hypot(x-basePos.x, z-basePos.z) < 1100 || Math.hypot(x-homePos.x, z-homePos.z) < 780) continue;
       const h = groundHeight(x,z);
@@ -392,14 +407,15 @@ function plantTrees(chunk, cx, cz){
       m.compose(at.set(x - cx*CH, h - .6, z - cz*CH), q.setFromAxisAngle(V(0,1,0), hash(i,seed+3)*6.28), sc);
       mesh.setMatrixAt(k, m); mesh.setColorAt(k, paint(c, i)); k++;
     }
-    mesh.count = k; chunk.add(mesh);
+    mesh.count = k; mesh.userData = {kind, full:k}; chunk.add(mesh); thin(mesh);
   };
-  scatter(oakGeo, treeMat, 350, 900, 11, 9, 95, 1, (c,i) => c.setHSL(.22 + hash(i,7)*.12, .5, .1 + hash(i,8)*.09));
-  scatter(bushGeo, treeMat, 500, 900, 23, 8, 230, 1, (c,i) => c.setHSL(.2 + hash(i,5)*.12, .45, .11 + hash(i,6)*.1));
+  yield* scatter('oak', oakGeo, treeMat, 350, 900, 11, 9, 95, 1, (c,i) => c.setHSL(.22 + hash(i,7)*.12, .5, .1 + hash(i,8)*.09));
+  yield* scatter('bush', bushGeo, treeMat, 500, 900, 23, 8, 230, 1, (c,i) => c.setHSL(.2 + hash(i,5)*.12, .45, .11 + hash(i,6)*.1));
   // a few herds of eight
   const herd = new THREE.InstancedMesh(animalGeo, animalMat, 64), q = new THREE.Quaternion(), at = V(), sc = V();
   let k = 0;
   for (let i=0;i<40 && k<64;i++){
+    if (i % 8 === 7) yield;
     const hx = (cx + hash(i+41, cx*6.1+cz) - .5)*CH, hz = (cz + hash(cz*4.7+i, cx+59) - .5)*CH, hh = groundHeight(hx,hz);
     if (hh < 9 || hh > 80 || Math.hypot(hx-basePos.x, hz-basePos.z) < 1150 || Math.hypot(hx-homePos.x, hz-homePos.z) < 800) continue;
     for (let j=0;j<8 && k<64;j++){
@@ -414,12 +430,13 @@ function plantTrees(chunk, cx, cz){
 }
 const col = { sand:new THREE.Color(0xc2ab7a), grass:new THREE.Color(0x3d5a2a), rock:new THREE.Color(0x66594c), snow:new THREE.Color(0xeef2f7) };
 const chunks = new Map(); let chunkQueue = [];
-function buildChunk(cx,cz){
+function* buildChunk(cx,cz, key){
   const g = new THREE.PlaneGeometry(CH, CH, SEG, SEG).rotateX(-Math.PI/2);
   const p = g.attributes.position, colors = new Float32Array(p.count*3), c = new THREE.Color();
   for (let i=0;i<p.count;i++){
     const x = p.getX(i) + cx*CH, z = p.getZ(i) + cz*CH, h = groundHeight(x,z);
     p.setY(i, h);
+    if (i % 250 === 249) yield;
     const n = noise(x/90, z/90);
     if (h < 8) c.copy(col.sand);
     else if (h < 250) c.copy(col.grass).lerp(col.rock, clamp((h-130)/100 + (n-.5)*.6, 0, 1));
@@ -427,23 +444,49 @@ function buildChunk(cx,cz){
     c.multiplyScalar(0.82 + n*0.36);
     colors.set([c.r,c.g,c.b], i*3);
   }
+  yield;
   g.computeVertexNormals();
   g.setAttribute('color', new THREE.BufferAttribute(colors,3));
-  const m = new THREE.Mesh(g, landMat); m.position.set(cx*CH, 0, cz*CH); scene.add(m);
-  plantTrees(m, cx, cz);
-  return m;
+  const m = new THREE.Mesh(g, landMat); m.position.set(cx*CH, 0, cz*CH); scene.add(m); chunks.set(key, m);
+  yield;
+  yield* plantTrees(m, cx, cz);
 }
+// smooth mode draws fewer plants
+let liteWorld = false, job = null;
+function thin(mesh){
+  const {kind, full} = mesh.userData;
+  mesh.count = !liteWorld ? full : kind === 'pine' ? Math.ceil(full*.45) : 0;
+}
+const finish = it => { while (!it.next().done); };
 function dropChunk(k, m){ scene.remove(m); m.geometry.dispose(); m.children.forEach(t => t.dispose()); chunks.delete(k); }
 function updateTerrain(pos, all){
   const px = Math.round(pos.x/CH), pz = Math.round(pos.z/CH), want = new Set();
   chunkQueue = [];
   for (let dx=-RING;dx<=RING;dx++) for (let dz=-RING;dz<=RING;dz++){
     const k = (px+dx)+','+(pz+dz); want.add(k);
-    if (!chunks.has(k)) chunkQueue.push([px+dx, pz+dz, k, dx*dx+dz*dz]);
+    if (!chunks.has(k) || job?.key === k) chunkQueue.push([px+dx, pz+dz, k, dx*dx+dz*dz]);
   }
-  for (const [k,m] of chunks) if (!want.has(k)){ dropChunk(k, m); }
+  for (const [k,m] of chunks) if (!want.has(k)){ dropChunk(k, m); if (job?.key === k) job = null; }
   chunkQueue.sort((a,b)=>a[3]-b[3]);
-  for (const [x,z,k] of chunkQueue.slice(0, all ? 99 : 1)) chunks.set(k, buildChunk(x,z));
+  // smooth mode skips plants and the base when they are too far to matter
+  for (const m of chunks.values()){
+    const far = liteWorld && Math.max(Math.abs(Math.round(m.position.x/CH) - px), Math.abs(Math.round(m.position.z/CH) - pz)) > 1;
+    for (const c of m.children) c.visible = !far;
+  }
+  baseGroup.visible = !liteWorld || Math.hypot(pos.x-basePos.x, pos.z-basePos.z) < 6500;
+  if (all){
+    if (job){ finish(job.it); job = null; }
+    for (const [x,z,k] of chunkQueue) if (!chunks.has(k)) finish(buildChunk(x,z,k));
+    return;
+  }
+  const until = performance.now() + 3;
+  do {
+    if (!job){
+      const next = chunkQueue.find(([,,k]) => !chunks.has(k)); if (!next) return;
+      job = {key: next[2], it: buildChunk(...next.slice(0,3))};
+    }
+    if (job.it.next().done) job = null;
+  } while (performance.now() < until);
 }
 
 /* ---------- textures, clouds, particles ---------- */
@@ -520,7 +563,7 @@ const mirrorSky = (() => {
   x.fillStyle = '#fff'; for (const [px,py,rx] of [[90,60,34],[300,45,52],[430,80,28]]){ x.beginPath(); x.ellipse(px,py,rx,rx*.3,0,0,7); x.fill(); }
   const t = new THREE.CanvasTexture(c); t.mapping = THREE.EquirectangularReflectionMapping; t.colorSpace = THREE.SRGBColorSpace; return t;
 })();
-const BLACK = 0x020203;
+const BLACK = 0x020203, lampMats = {};
 function makeJet(body, trim){
   const jet = new THREE.Group();
   const black = body === BLACK;
@@ -568,7 +611,7 @@ function makeJet(body, trim){
   add(new THREE.BoxGeometry(.6,.5,.5), dark, 0,.55,-4.2);
   for (const [z,r] of [[-5.5,.58],[-3.6,.68]]) add(new THREE.TorusGeometry(r,.035,8,28,Math.PI), paint, 0,.7,z).scale.y = .9;
   add(new THREE.BoxGeometry(.14,.16,3.6), paint, 0,.98,-1);
-  const lamp = (color, x,y,z) => add(new THREE.SphereGeometry(.09,10,8), new THREE.MeshBasicMaterial({color:new THREE.Color(color).multiplyScalar(4)}), x,y,z);
+  const lamp = (color, x,y,z) => add(new THREE.SphereGeometry(.09,10,8), lampMats[color] ??= new THREE.MeshBasicMaterial({color:new THREE.Color(color).multiplyScalar(4)}), x,y,z);
   for (const s of [-1,1]){
     add(plate([[s*.55,-7],[s*1.55,-3],[s*1.7,-1],[s*.8,-1]], .09), skin, 0,.02,0);
     add(new THREE.TorusGeometry(.58,.07,8,22), accent, s*1.05,-.25,-1.1);
@@ -595,6 +638,7 @@ function makeJet(body, trim){
     const wheel = new THREE.Mesh(new THREE.CylinderGeometry(.42,.42,.3,16).rotateZ(Math.PI/2), dark); wheel.position.set(x,-2,z); gear.add(wheel);
     const door = new THREE.Mesh(new THREE.BoxGeometry(.05,.9,1), skin); door.position.set(x+.28,-1.05,z); gear.add(door);
   }
+  weld(gear); weld(jet, [gear, ...jet.userData.flames]);
   jet.userData.gear = gear; shade(jet);
   return jet;
 }
@@ -832,6 +876,12 @@ function setTime(name){
 }
 
 /* ---------- story ---------- */
+function applyWorld(){
+  liteWorld = !highQuality; skyMat.uniforms.lite.value = landLite.value = liteWorld ? 1 : 0;
+  chunks.forEach(m => m.children.forEach(thin));
+  for (const l of [...life.lights, rim, glowUnder]) l.visible = highQuality;
+  for (const p of grazers) p.grass.visible = highQuality;
+}
 function toMenu(){ state = 'menu'; hush(); $('story').style.display = 'none'; player.mesh.visible = true; showMenu('AKJETFIGHTER', 'The skies over Port Aurora are waiting.', 'START STORY'); }
 const CHAPTERS = [
   { title:'FIRST LIGHT', time:'day', base:[0,-7000], patrol:2, scramble:2,
@@ -961,7 +1011,7 @@ function buildBase(){
   for (let z=-440;z<=440;z+=40) for (const x of [-48,48]) box(baseGroup, lamp, 2,2,2, x,2,z);
   for (let i=0;i<5;i++) box(baseGroup, olive, 46,18,60, 310,9,-300+i*90); // barracks
   const add = (name, x, z, hp, radius, height, make) => {
-    const g = new THREE.Group(); g.position.set(x,0,z); baseGroup.add(g); make(g);
+    const g = new THREE.Group(); g.position.set(x,0,z); baseGroup.add(g); make(g); weld(g, dish ? [dish] : []);
     structures.push({name, mesh:g, pos:basePos.clone().add(V(x,height,z)), dir:V(), q:new THREE.Quaternion(), speed:0, hp, radius, ground:true, gunT:rand(0,2), smoke:0, dead:false});
   };
   const hangar = g => {
@@ -1007,7 +1057,7 @@ function wreck(h){
   for (let i=0;i<4;i++){ const roof = new THREE.Mesh(new THREE.CylinderGeometry(26,26,60,20,1,false,0,Math.PI), steel);
     roof.rotation.set(Math.PI/2, Math.PI/2, 0); roof.position.set(-130, 0, -120+i*120); home.add(roof); }
   box(concrete, 16,60,16, 120,30,150); box(steel, 34,14,34, 120,66,150); box(beacon, 4,4,4, 120,76,150);
-  shade(home);
+  weld(home); shade(home);
 }
 const hostiles = () => enemies.concat(structures.filter(t => !t.dead));
 function weld(root, keep=[]){
@@ -1303,7 +1353,7 @@ function setupMission(){
   player.pos.set(0, 33, 380); player.q.identity(); player.speed = 0; player.calm = 0; player.takeoff = 0; player.hp = 100; player.missiles = 12; player.hurt = 0; resetView();
   player.mesh.visible = true;
   basePos.set(chapter().base[0], 30, chapter().base[1]);
-  for (const [k,m] of [...chunks]) dropChunk(k, m);
+  job = null; for (const [k,m] of [...chunks]) dropChunk(k, m);
   buildBase(); trimBase();
   phase = 'takeoff'; scrambled = false; askedBackup = false; winT = 0; chatT = 9; lowSaid = false;
   target = null; lockT = 0; camSnap = true;
@@ -1384,7 +1434,7 @@ addEventListener('keydown', e => {
   if (e.target.tagName === 'INPUT') return;
   if (e.code === 'KeyT') callOpen = !callOpen;
   if (e.code === 'KeyN' && state === 'play') toggleNight();
-  if (e.code === 'KeyG'){ toggleQuality(); say(highQuality ? 'HIGH GRAPHICS' : 'LOW GRAPHICS', 1.5); }
+  if (e.code === 'KeyG'){ toggleQuality(); try { localStorage.setItem('akjet-gfx', highQuality ? 'high' : 'low'); } catch {} say(highQuality ? 'HIGH GRAPHICS' : 'SMOOTH MODE', 1.5); }
   if (e.code.startsWith('Arrow') || e.code === 'Space') e.preventDefault();
   keys[e.code] = true;
   if (e.repeat) return;
@@ -1817,7 +1867,7 @@ let W = 0, H = 0;
 function resize(){
   W = innerWidth; H = innerHeight;
   renderer.setSize(W, H); composer.setSize(W, H); camera.aspect = W/H; camera.updateProjectionMatrix();
-  const d = Math.min(devicePixelRatio, 2);
+  const d = Math.min(devicePixelRatio, 1.5);
   hud.width = W*d; hud.height = H*d; hud.style.width = W+'px'; hud.style.height = H+'px';
   ctx.setTransform(d,0,0,d,0,0);
 }
@@ -2228,7 +2278,7 @@ function frame(now){
   // a slow computer is switched to low graphics once, after a few slow seconds of flying
   if (!autoLowered && highQuality && state === 'play' && !document.hidden){
     slowFor = dt > .045 ? slowFor + dt : Math.max(0, slowFor - dt*2);
-    if (slowFor > 2){ autoLowered = true; toggleQuality(); say('LOW GRAPHICS FOR SPEED (G TO CHANGE)', 3.5); }
+    if (slowFor > 2){ autoLowered = true; toggleQuality(); say('SMOOTH MODE (G TO CHANGE)', 3.5); }
   }
   heroShot(state === 'menu', now);
   if (state === 'menu'){
@@ -2241,8 +2291,15 @@ function frame(now){
     $('call').style.display = show && !(cockpit.visible && camera.aspect > 1.3) ? 'block' : 'none';
     if (show) drawCall(dt, now*.001); }
   if (cockpit.visible) drawInstruments(dt);
-  composer.render();
+  if (highQuality) composer.render(); else renderer.render(scene, camera);
+  meter(dt);
   drawHUD();
+}
+{ const gl = renderer.getContext(), info = gl.getExtension('WEBGL_debug_renderer_info');
+  const chip = info ? String(gl.getParameter(info.UNMASKED_RENDERER_WEBGL)) : '';
+  let chosen = null; try { chosen = localStorage.getItem('akjet-gfx'); } catch {}
+  const modest = /HD Graphics|UHD Graphics|SwiftShader|Basic Render|Mali|Adreno|PowerVR/i.test(chip) || matchMedia('(pointer: coarse)').matches;
+  if (chosen ? chosen === 'low' : modest){ highQuality = false; autoLowered = true; applyQuality(); applyWorld(); }
 }
 mission = saved; setupMission(); msgT = 0; hush(); skipTakeoff();
 $('menu').classList.add('home'); home();
