@@ -25,7 +25,7 @@ A 3D fighter jet game that runs in the browser. You are Captain Akeshu: take off
 | N | Night or day |
 | G | High graphics or smooth mode (smooth is automatic on modest graphics) |
 | T | Show or hide the video call |
-| P / M | Pause / mute |
+| P / M | Pause / mute (or use the sound button on screen) |
 
 ## Run it
 
